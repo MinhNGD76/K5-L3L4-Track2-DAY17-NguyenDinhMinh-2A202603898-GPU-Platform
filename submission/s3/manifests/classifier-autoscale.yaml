@@ -1,0 +1,42 @@
+# Scale tầng GPU theo HÀNG ĐỢI, không theo CPU (S2: policy CPU có p95 chờ 147 s, policy queue 3 s).
+# Thêm trigger cron để bật sẵn trước cao điểm, vì một pod GPU cần ~41 s mới Ready,
+# trong thời gian đó tồn đọng λ·T_cold = 700 × 41.25 ≈ 28,900 ảnh.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  scaleTargetRef:
+    name: parcel-classifier
+  minReplicaCount: 2            # 1 theo sizing + 1 N+1
+  maxReplicaCount: 4            # trần ngân sách: 4 × T4
+  pollingInterval: 5            # giống DECIDE_EVERY trong S2
+  cooldownPeriod: 300           # không scale down vội rồi phải trả cold start lần nữa
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - {type: Pods, value: 2, periodSeconds: 15}
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - {type: Pods, value: 1, periodSeconds: 120}
+  triggers:
+    # Số ảnh chờ trong Redis Stream. 1 replica xử lý 2000 img/s × ρ 0.5 = 1000 img/s;
+    # mục tiêu ~200 ảnh chờ/replica ≈ 0.2 s hàng đợi, nằm trong SLO 300 ms.
+    - type: redis-streams
+      metadata:
+        address: parcel-queue.logix-sorting:6379
+        stream: parcels
+        consumerGroup: classifier
+        pendingEntriesCount: "200"
+    # Cao điểm 18–23h (giờ Việt Nam): bật sẵn 3 replica từ 17:30.
+    - type: cron
+      metadata:
+        timezone: Asia/Ho_Chi_Minh
+        start: "30 17 * * *"
+        end: "0 23 * * *"
+        desiredReplicas: "3"

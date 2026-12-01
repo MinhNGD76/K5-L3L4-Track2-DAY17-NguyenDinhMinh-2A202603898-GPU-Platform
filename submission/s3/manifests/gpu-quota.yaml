@@ -1,0 +1,70 @@
+# Chia pool T4 giữa hai team bằng Kueue (cùng cohort "logix-gpu"):
+#  - sorting (serving): quota 4 GPU, đòi lại GPU cho mượn ngay khi cần (reclaimWithinCohort: Any);
+#  - ml (huấn luyện lại từ ảnh độ tin cậy thấp): quota 0, chỉ mượn GPU serving đang bỏ trống,
+#    chủ yếu ban đêm khi tải thấp, và bị preempt khi serving cần lại.
+# Serving pod đi qua Kueue nhờ tích hợp pod (label kueue.x-k8s.io/queue-name trên Deployment).
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: sorting-critical
+value: 100000
+description: "Serving phân loại kiện: không được để job huấn luyện chiếm GPU."
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: t4
+spec:
+  nodeLabels:
+    nvidia.com/gpu.product: Tesla-T4
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: sorting-serving
+spec:
+  cohort: logix-gpu
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: logix-sorting}
+  preemption:
+    reclaimWithinCohort: Any
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu"]
+      flavors:
+        - name: t4
+          resources:
+            - {name: nvidia.com/gpu, nominalQuota: 4}
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: ml-training
+spec:
+  cohort: logix-gpu
+  namespaceSelector:
+    matchLabels: {kubernetes.io/metadata.name: logix-ml}
+  preemption:
+    reclaimWithinCohort: Never
+    withinClusterQueue: LowerPriority
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu"]
+      flavors:
+        - name: t4
+          resources:
+            - {name: nvidia.com/gpu, nominalQuota: 0, borrowingLimit: 2}
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: serving
+  namespace: logix-sorting
+spec:
+  clusterQueue: sorting-serving
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: retrain
+  namespace: logix-ml
+spec:
+  clusterQueue: ml-training

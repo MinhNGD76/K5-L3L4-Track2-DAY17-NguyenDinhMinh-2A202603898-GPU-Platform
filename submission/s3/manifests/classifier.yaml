@@ -1,0 +1,85 @@
+# Tầng GPU: ResNet-18 (fp16 + channels_last + torch.compile, tag `compile` ở S1).
+# replicas 2 = 1 theo công thức sizing (ceil(700 / (2000 × 0.5))) + 1 dự phòng N+1.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+  labels: {app: parcel-classifier, tier: classifier}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: parcel-classifier}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}   # luôn giữ đủ pod Ready khi cập nhật model
+  template:
+    metadata:
+      labels:
+        app: parcel-classifier
+        tier: classifier
+        kueue.x-k8s.io/queue-name: serving             # tính vào quota GPU của team sorting (gpu-quota.yaml)
+    spec:
+      nodeSelector:
+        nvidia.com/gpu.product: Tesla-T4               # nhãn do NVIDIA GPU Operator (GFD) gắn
+      priorityClassName: sorting-critical              # serving được ưu tiên hơn job huấn luyện
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      topologySpreadConstraints:                       # 2 pod nằm ở 2 zone khác nhau
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: parcel-classifier}
+      terminationGracePeriodSeconds: 30                # xử lý xong batch đang chạy rồi mới thoát
+      containers:
+        - name: server
+          image: registry.example.com/logix/parcel-classifier:1.4.0
+          env:
+            - {name: MAX_BATCH, value: "64"}
+            - {name: MAX_BATCH_WAIT_MS, value: "10"}
+            - {name: QUEUE_URL, value: "redis://parcel-queue.logix-sorting:6379/0"}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: metrics, containerPort: 9090}
+          resources:
+            requests: {cpu: "2", memory: 4Gi, nvidia.com/gpu: 1}
+            limits: {cpu: "4", memory: 6Gi, nvidia.com/gpu: 1}
+          # Khởi động: kéo weights + torch.compile + batch warmup ≈ 11.25 s đo ở S1 (T_cold).
+          # startupProbe cho tối đa 90 s trước khi kubelet coi là hỏng.
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 18
+          # Ready CHỈ khi model đã load VÀ đã chạy xong một batch warmup (đã compile),
+          # để Service không gửi request vào pod đang compile (request đầu sẽ chờ ~11 s).
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  selector: {app: parcel-classifier}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+    - {name: metrics, port: 9090, targetPort: metrics}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: parcel-classifier
+  namespace: logix-sorting
+spec:
+  minAvailable: 1                                       # node drain không được rút cả 2 GPU pod cùng lúc
+  selector:
+    matchLabels: {app: parcel-classifier}

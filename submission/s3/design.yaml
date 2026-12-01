@@ -1,0 +1,64 @@
+# Section 3 · machine-readable half of the design. The checker recomputes every number here.
+# Lý do và giải thích: DESIGN.md. Mọi số đo dẫn từ results/s1.json và results/s2.json.
+app:
+  name: "LogiX-VN Parcel Classifier · 100 trạm phân loại"
+  one_line: "Camera tại trạm phân loại chụp ảnh kiện hàng trên băng chuyền; ResNet-18 trên GPU phân loại để cửa gạt đẩy kiện vào đúng làn trước khi kiện đi hết 1 m."
+load:
+  peak_rps: 700          # 100 trạm × 3.5 kiện/s × 2 ảnh/kiện
+  peak_to_avg: 3         # trung bình ≈ 233 img/s ≈ 20.2 triệu ảnh/ngày
+  slo_p95_ms: 300
+  assumption_why: >-
+    Hiện chạy cho 1 trạm; 100× = 100 trạm. Một băng chuyền cross-belt xử lý khoảng 12,600 kiện/giờ
+    lúc cao điểm (3.5 kiện/s), mỗi kiện 2 ảnh (trên + cạnh) → 7 img/s/trạm → 700 img/s.
+    Cao điểm 18–23h sau giờ chốt đơn TMĐT, đêm gần như nghỉ → peak/avg ≈ 3.
+    SLO: băng chạy 2 m/s, camera cách cửa gạt 1 m → 500 ms; giữ 200 ms cho mạng WAN và
+    cơ cấu gạt → p95 end-to-end 300 ms.
+tiers:
+  - name: gateway
+    kind: Deployment
+    bound: io              # nhận ảnh qua HTTP, đẩy vào hàng đợi, giữ kết nối chờ kết quả (async)
+    load_share: 1.0
+    per_replica_rps: 400   # giả định: 1 pod async 1 vCPU; S2 cho thấy async/threads đạt ~5.9× với việc IO
+    target_util: 0.6
+    replicas_peak: 3       # ceil(700 / (400 × 0.6)) = ceil(2.92) = 3
+    replicas_min: 2
+    latency_s: 0.03        # giữ request suốt vòng gateway → queue → GPU → trả kết quả
+    in_flight: 21          # L = λW = 700 × 0.03
+    cold_start_s: 5
+    scale_signal: concurrency
+    gpu: {type: none, per_replica: 0, sharing: none}
+  - name: classifier
+    kind: Deployment
+    bound: gpu             # ResNet-18 fp16 + channels_last + torch.compile (tag compile ở S1)
+    load_share: 1.0
+    per_replica_rps: 2000  # bảo thủ: ~11% của 17,849 img/s đo ở S1 (batch 256); serving dùng batch
+                           # động ≤ 64, chờ gom ≤ 10 ms, cộng chi phí giải mã/serialize request
+    target_util: 0.5
+    replicas_peak: 1       # ceil(700 / (2000 × 0.5)) = 1 → thêm 1 bản dự phòng N+1 (xem DESIGN.md)
+    replicas_min: 1
+    latency_s: 0.02        # chờ gom batch ≤ 10 ms + tính ~3–10 ms + overhead
+    in_flight: 14          # L = λW = 700 × 0.02
+    cold_start_s: 41.25    # 11.25 s đo ở S1 (load + compile + batch đầu) + ~30 s kéo image và lên lịch pod (giả định)
+    scale_signal: queue_depth
+    gpu: {type: nvidia-t4, per_replica: 1, sharing: dedicated}
+evidence:
+  from_s1: {X_gpu_img_s: 17849.330746950465, T_cold_s: 11.245296057999894}
+  from_s2: {queue_policy_p95_wait_s: 3, cpu_policy_p95_wait_s: 147}
+cost:
+  gpu_hour_usd: 0.526            # AWS g4dn.xlarge (1× T4, 4 vCPU) on-demand, us-east-1, giá tham khảo
+  gpu_hours_per_day_min: 24      # 1 GPU suốt ngày (ngày thấp điểm)
+  gpu_hours_per_day_peak: 48     # 2 GPU suốt ngày (ngày sale 11.11/12.12)
+  usd_per_1k_requests: 0.00094   # ngày thường 36 GPU-h × 0.526 = $18.94 / 20,160 nghìn ảnh
+failure_modes:
+  - what: "Ánh sáng/camera bẩn hoặc bao bì mới làm model đoán sai nhưng vẫn trả kết quả"
+    detect: "Tỉ lệ dự đoán có softmax max < 0.6 theo từng trạm tăng vượt 3× mức nền; tỉ lệ kiện bị nhân viên sửa làn"
+    respond: "Kiện độ tin cậy thấp đi làn thủ công; cảnh báo trạm đó; lưu ảnh để gán nhãn và huấn luyện lại"
+  - what: "Mất node GPU giữa ca cao điểm; pod mới cần ~41 s cold start, tồn đọng 700 × 41 ≈ 28,900 ảnh"
+    detect: "Số replica Ready < 2; tuổi của message cũ nhất trong hàng đợi > 300 ms"
+    respond: "Bản dự phòng N+1 nhận tải ngay; PodDisruptionBudget chặn drain đồng thời; trạm chuyển kiện sang làn tuần hoàn cho đến khi hết tồn đọng"
+  - what: "Tải tăng 3× đầu ca 18h ngày sale, nhanh hơn một lần cold start"
+    detect: "queue_depth và p95 latency tăng; lịch sale đã biết trước"
+    respond: "KEDA cron scale trước 17:30; scale theo queue_depth (không theo CPU, vì S2: CPU policy p95 chờ 147 s)"
+  - what: "Mất kết nối WAN giữa một trạm và cụm"
+    detect: "rps nhận từ trạm đó về 0 trong khi heartbeat edge vẫn còn"
+    respond: "Trạm chuyển sang đọc mã vạch, đưa kiện vào làn chờ; replay ảnh khi có mạng lại để đối soát"
