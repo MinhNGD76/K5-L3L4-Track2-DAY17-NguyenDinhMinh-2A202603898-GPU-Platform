@@ -25,28 +25,45 @@ from PIL import Image
 from lab.common import DATA
 
 IMAGE_SIZE = 64          # the camera crop size used at the sorting station
-BATCH_SIZE = 16
-INFER_BATCH = 16
+BATCH_SIZE = 64
+INFER_BATCH = 256
 NUM_WORKERS = 0
 MEAN, STD = (0.491, 0.482, 0.447), (0.247, 0.243, 0.262)
 
 
 class ParcelImages(torch.utils.data.Dataset):
+    """Returns raw uint8 32x32 CHW tensors; resize + normalize happen on the GPU (see gpu_preprocess)."""
+
     def __init__(self, split: str):
         d = np.load(DATA / "cifar10k.npz")
-        self.x, self.y = d[f"x_{split}"], d[f"y_{split}"]
-        self.tf = T.Compose([T.ToTensor(), T.Normalize(MEAN, STD)])
+        # NHWC uint8 -> NCHW uint8, once, up front (no PIL, no float32 on the CPU)
+        self.x = torch.from_numpy(d[f"x_{split}"]).permute(0, 3, 1, 2).contiguous()
+        self.y = torch.from_numpy(d[f"y_{split}"])
 
     def __len__(self):
         return len(self.y)
 
     def __getitem__(self, i):
-        img = Image.fromarray(self.x[i]).resize((IMAGE_SIZE, IMAGE_SIZE), Image.BILINEAR)
-        return self.tf(img), int(self.y[i])
+        return self.x[i], self.y[i]
+
+
+_NORM_CACHE: dict = {}
+
+
+def gpu_preprocess(x: torch.Tensor) -> torch.Tensor:
+    """uint8 (N,3,32,32) on device -> normalized float (N,3,64,64), same math as PIL bilinear + ToTensor + Normalize."""
+    key = x.device
+    if key not in _NORM_CACHE:
+        _NORM_CACHE[key] = (torch.tensor(MEAN, device=x.device).view(1, 3, 1, 1),
+                            torch.tensor(STD, device=x.device).view(1, 3, 1, 1))
+    mean, std = _NORM_CACHE[key]
+    x = x.float().div_(255.0)
+    x = F.interpolate(x, size=(IMAGE_SIZE, IMAGE_SIZE), mode="bilinear", align_corners=False, antialias=False)
+    return ((x - mean) / std).contiguous(memory_format=torch.channels_last)
 
 
 def build_model() -> torch.nn.Module:
-    return torchvision.models.resnet18(num_classes=10)
+    return torchvision.models.resnet18(num_classes=10).to(memory_format=torch.channels_last)
 
 
 def make_optimizer(model):
@@ -66,22 +83,29 @@ def infer_loader():
 def train_one_epoch(model, opt, loader, device) -> list[float]:
     model.train()
     losses = []
+    use_amp = device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     for step, (x, y) in enumerate(loader):
         x, y = x.to(device), y.to(device)
-        loss = F.cross_entropy(model(x), y)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+            loss = F.cross_entropy(model(gpu_preprocess(x)), y)
         opt.zero_grad()
-        loss.backward()
-        opt.step()
-        losses.append(loss.item())
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
+        losses.append(loss.detach())          # stays on the GPU: no CPU<->GPU sync per step
         if step % 100 == 0:
-            print(f"  step {step:4d}  loss {np.mean(losses[-100:]):.3f}")
-    return losses
+            print(f"  step {step:4d}  loss {torch.stack(losses[-100:]).float().mean().item():.3f}")
+    return torch.stack(losses).float().cpu().tolist()   # one sync at the end
 
 
 def prepare_for_inference(model, device):
-    return model.to(device).eval()
+    model = model.to(device).eval()
+    # compiled once here; the first infer_step pays the compile cost (counted in cold start)
+    return torch.compile(model) if device.type == "cuda" else model
 
 
 @torch.no_grad()
 def infer_step(model, x):
-    return model(x)
+    with torch.autocast(device_type=x.device.type, dtype=torch.float16, enabled=x.device.type == "cuda"):
+        return model(gpu_preprocess(x))

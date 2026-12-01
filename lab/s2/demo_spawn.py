@@ -14,6 +14,13 @@ def square(x):
     return x * x
 
 
-print(f"pid {os.getpid()} starting a pool")
-with ProcessPoolExecutor(2) as pool:
-    print(list(pool.map(square, range(8))))
+def main():
+    print(f"pid {os.getpid()} starting a pool")
+    with ProcessPoolExecutor(2) as pool:
+        print(list(pool.map(square, range(8))))
+
+
+# spawn starts a fresh interpreter that RE-IMPORTS this module to find `square`.
+# Without this guard every child would run the pool code again on import.
+if __name__ == "__main__":
+    main()

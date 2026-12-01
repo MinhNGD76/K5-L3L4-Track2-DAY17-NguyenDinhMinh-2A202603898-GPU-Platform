@@ -25,14 +25,26 @@ def run_threads(fn, tasks, n):
         return list(ex.map(lambda t: fn(*t), tasks))
 
 
+def _call(fn, task):
+    """Module-level (hence picklable) adapter: a lambda cannot be pickled to a spawned child."""
+    return fn(*task)
+
+
 def run_processes(fn, tasks, n):
+    # `fn` must itself be a module-level function so it can be pickled by reference.
     with ProcessPoolExecutor(max_workers=n) as ex:
-        return list(ex.map(lambda t: fn(*t), tasks))
+        return list(ex.map(_call, [fn] * len(tasks), tasks))
 
 
 async def run_async(afn, tasks, n):
     """Run `afn(*task)` coroutines with at most n in flight. Return results in task order."""
-    raise NotImplementedError("TODO: section 2, stage 4")
+    sem = asyncio.Semaphore(n)
+
+    async def one(t):
+        async with sem:                 # at most n requests in flight
+            return await afn(*t)
+
+    return await asyncio.gather(*(one(t) for t in tasks))   # gather keeps task order
 
 
 RUNNERS = {"sequential": run_sequential, "threads": run_threads, "processes": run_processes}
