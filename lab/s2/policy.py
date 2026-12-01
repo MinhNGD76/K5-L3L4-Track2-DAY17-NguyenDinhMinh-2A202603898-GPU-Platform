@@ -49,16 +49,41 @@ def policy_cpu(obs: Obs, mem: dict) -> int:
     return desired
 
 
-def policy_queue(obs: Obs, mem: dict) -> int:
-    """TODO (section 2, stage 6): scale on the work that is waiting, not on CPU.
+DRAIN_S = 2          # clear the current backlog within ~2 s of capacity (SLO is 2 s of waiting)
+HEADROOM = 2.0       # target capacity = 2x the forecast arrival rate (late work costs more than idle)
+TREND_K = 1.5        # how far to extrapolate the arrival growth over one cold start
+DOWN_WINDOW_S = 10   # scale down only to the highest recommendation of the last 10 s
 
-    Things a good answer thinks about (no formula given on purpose):
-      * how much work one worker clears per decision interval
-      * workers that are still starting will help soon, but not now
-      * a burst that lasts less than one cold start
-      * scaling down too eagerly, then paying the cold start again
+
+def policy_queue(obs: Obs, mem: dict) -> int:
+    """Scale on the work that is waiting (queue), not on CPU.
+
+    1. Arrival rate now: what was served this step + how fast the queue grew since the last decision.
+    2. Forecast: a worker asked for now is ready only after cold_s seconds, so size for the rate
+       expected THEN (current rate + growth/s * cold_s). Longer cold start -> scale earlier.
+    3. Workers = (forecast rate * headroom + backlog / DRAIN_S) / capacity of one worker.
+       The controller compares this to ready + starting, so starting workers are counted once.
+    4. Scale down slowly (max over a short window) to avoid paying cold start again on a dip.
+    No trace-specific constants: only obs fields and the decision interval are used.
     """
-    raise NotImplementedError("TODO: section 2, stage 6")
+    prev_waiting = mem.get("prev_waiting", obs.waiting)
+    mem["prev_waiting"] = obs.waiting
+    lam = max(0.0, obs.running + (obs.waiting - prev_waiting) / DECIDE_EVERY)      # tasks/s now
+
+    prev_lam = mem.get("lam", lam)
+    mem["lam"] = lam
+    growth = max(0.0, (lam - prev_lam) / DECIDE_EVERY)                             # tasks/s per s
+    lam_when_ready = lam + TREND_K * growth * obs.cold_s
+
+    want = math.ceil((lam_when_ready * HEADROOM + obs.waiting / DRAIN_S) / obs.capacity)
+    want = max(MIN_WORKERS, want)
+
+    current = obs.ready + obs.starting
+    recs = [(t, d) for t, d in mem.get("recs", []) if obs.t - t < DOWN_WINDOW_S] + [(obs.t, want)]
+    mem["recs"] = recs
+    if want < current:
+        want = max(d for _, d in recs)
+    return want
 
 
 POLICIES = {"cpu": policy_cpu, "queue": policy_queue}
